@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-wavelet`: Pure-Rattle Wavelet Tree for $O(\log \Sigma)$ Subarray Quantiles & Range Frequency.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Coordinate-compressed `WaveletTree` over arbitrary signed `i64` sequences
+//! - $O(\log \Sigma)$ `range_kth(l, r, k)` exact $k$-th smallest order statistic on ANY slice `[l..=r]`
+//! - $O(\log \Sigma)$ `range_freq(l, r, lo, hi)` count of elements in `[lo..=hi]` within `[l..=r]`
+//! - $O(\log \Sigma)$ `count_le(l, r, x)` count of elements $\le x$ within `[l..=r]`.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::vec::Vec;
+
+#[derive(Clone, Debug)]
+struct WaveNode {
+    lo: usize,
+    hi: usize,
+    /// `left_prefix[i]` = number of elements in `0..i` routed to the left child (`val <= mid`).
+    left_prefix: Vec<usize>,
+    left: Option<usize>,
+    right: Option<usize>,
+}
+
+/// Wavelet Tree supporting exact subarray $k$-th order statistic and 2D orthogonal range counting.
+#[derive(Clone, Debug)]
+pub struct WaveletTree {
+    n: usize,
+    alphabet: Vec<i64>,
+    nodes: Vec<WaveNode>,
+    root: Option<usize>,
+}
+
+impl WaveletTree {
+    pub fn build(values: &[i64]) -> WaveletTree {
+        let n = values.len();
+        if n == 0 {
+            return WaveletTree {
+                n: 0,
+                alphabet: Vec::new(),
+                nodes: Vec::new(),
+                root: None,
+            };
+        }
+        let mut alphabet = values.to_vec();
+        alphabet.sort_unstable();
+        alphabet.dedup();
+        let compressed: Vec<usize> = values
+            .iter()
+            .map(|v| alphabet.binary_search(v).unwrap())
+            .collect();
+        let mut nodes = Vec::new();
+        let root = WaveletTree::build_rec(&compressed, 0, alphabet.len() - 1, &mut nodes);
+        WaveletTree {
+            n,
+            alphabet,
+            nodes,
+            root: Some(root),
+        }
+    }
+
+    fn build_rec(seq: &[usize], lo: usize, hi: usize, nodes: &mut Vec<WaveNode>) -> usize {
+        if lo == hi || seq.is_empty() {
+            let idx = nodes.len();
+            nodes.push(WaveNode {
+                lo,
+                hi,
+                left_prefix: Vec::new(),
+                left: None,
+                right: None,
+            });
+            return idx;
+        }
+        let mid = lo + (hi - lo) / 2;
+        let mut left_prefix = Vec::with_capacity(seq.len() + 1);
+        let mut l_seq = Vec::new();
+        let mut r_seq = Vec::new();
+        left_prefix.push(0);
+        for &v in seq {
+            if v <= mid {
+                l_seq.push(v);
+            } else {
+                r_seq.push(v);
+            }
+            left_prefix.push(l_seq.len());
+        }
+        let left = if !l_seq.is_empty() {
+            Some(WaveletTree::build_rec(&l_seq, lo, mid, nodes))
+        } else {
+            None
+        };
+        let right = if !r_seq.is_empty() {
+            Some(WaveletTree::build_rec(&r_seq, mid + 1, hi, nodes))
+        } else {
+            None
+        };
+        let idx = nodes.len();
+        nodes.push(WaveNode {
+            lo,
+            hi,
+            left_prefix,
+            left,
+            right,
+        });
+        idx
+    }
+
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// Returns the 0-based `k`-th smallest value in inclusive subarray `[l..=r]`.
+    pub fn range_kth(&self, mut l: usize, mut r: usize, mut k: usize) -> Option<i64> {
+        if self.n == 0 || l > r || r >= self.n || k > r - l {
+            return None;
+        }
+        let mut cur = self.root?;
+        loop {
+            let node = &self.nodes[cur];
+            if node.lo == node.hi {
+                return Some(self.alphabet[node.lo]);
+            }
+            let lb = node.left_prefix[l];
+            let rb = node.left_prefix[r + 1];
+            let in_left = rb - lb;
+            if k < in_left {
+                l = lb;
+                r = rb - 1;
+                cur = node.left?;
+            } else {
+                k -= in_left;
+                l = l - lb;
+                r = r - rb;
+                cur = node.right?;
+            }
+        }
+    }
+
+    /// Counts elements `<= x` in inclusive subarray `[l..=r]`.
+    pub fn count_le(&self, l: usize, r: usize, x: i64) -> usize {
+        if self.n == 0 || l > r || r >= self.n {
+            return 0;
+        }
+        let upper = self.alphabet.partition_point(|&v| v <= x);
+        if upper == 0 {
+            return 0;
+        }
+        let max_sym = upper - 1;
+        let Some(root) = self.root else {
+            return 0;
+        };
+        self.count_le_rec(root, l, r, max_sym)
+    }
+
+    fn count_le_rec(&self, idx: usize, l: usize, r: usize, max_sym: usize) -> usize {
+        if l > r {
+            return 0;
+        }
+        let node = &self.nodes[idx];
+        if node.hi <= max_sym {
+            return r - l + 1;
+        }
+        if node.lo > max_sym {
+            return 0;
+        }
+        let lb = node.left_prefix[l];
+        let rb = node.left_prefix[r + 1];
+        let mut ans = 0usize;
+        if rb > lb {
+            if let Some(lc) = node.left {
+                ans += self.count_le_rec(lc, lb, rb - 1, max_sym);
+            }
+        }
+        let r_cnt = (r - l + 1) - (rb - lb);
+        if r_cnt > 0 {
+            if let Some(rc) = node.right {
+                ans += self.count_le_rec(rc, l - lb, r - rb, max_sym);
+            }
+        }
+        ans
+    }
+
+    /// Counts elements in value band `[val_lo..=val_hi]` inside inclusive subarray `[l..=r]`.
+    pub fn range_freq(&self, l: usize, r: usize, val_lo: i64, val_hi: i64) -> usize {
+        if val_lo > val_hi || self.n == 0 || l > r || r >= self.n {
+            return 0;
+        }
+        let up = self.count_le(l, r, val_hi);
+        let below = if val_lo == i64::MIN {
+            0
+        } else {
+            self.count_le(l, r, val_lo - 1)
+        };
+        up.saturating_sub(below)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wavelet_tree_subarray_kth_quantile_and_range_frequency() {
+        let prices = [10_200, 9_800, 10_500, 10_000, 9_900, 10_200, 11_000, 9_750];
+        let wt = WaveletTree::build(&prices);
+        assert_eq!(wt.len(), 8);
+        // Subarray [1..=5] = [9800, 10500, 10000, 9900, 10200] -> sorted: [9800, 9900, 10000, 10200, 10500]
+        assert_eq!(wt.range_kth(1, 5, 0), Some(9_800));
+        assert_eq!(wt.range_kth(1, 5, 2), Some(10_000)); // median
+        assert_eq!(wt.range_kth(1, 5, 4), Some(10_500));
+        assert_eq!(wt.range_freq(0, 7, 9_900, 10_200), 4);
+        assert_eq!(wt.count_le(2, 6, 10_100), 2);
+    }
+}
