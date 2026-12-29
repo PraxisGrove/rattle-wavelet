@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `rattle-wavelet`: Pure-Rattle Wavelet Tree for $O(\log \Sigma)$ Subarray Quantiles & Range Frequency.
+//! `rattle-wavelet`: Production-Grade Pure-Rattle Wavelet Tree for $O(\log \Sigma)$ Subarray Analytics.
 //!
 //! Zero external dependencies, zero `unsafe`:
-//! - Coordinate-compressed `WaveletTree` over arbitrary signed `i64` sequences
-//! - $O(\log \Sigma)$ `range_kth(l, r, k)` exact $k$-th smallest order statistic on ANY slice `[l..=r]`
-//! - $O(\log \Sigma)$ `range_freq(l, r, lo, hi)` count of elements in `[lo..=hi]` within `[l..=r]`
-//! - $O(\log \Sigma)$ `count_le(l, r, x)` count of elements $\le x$ within `[l..=r]`.
+//! - Coordinate-compressed `WaveletTree` over arbitrary signed `i64` sequences (including negatives & duplicates)
+//! - $O(\log \Sigma)$ `range_kth(l, r, k)`, `range_median(l, r)`, and `range_quantile(l, r, num, den)`
+//! - $O(\log \Sigma)$ `range_freq(l, r, lo, hi)`, `count_le`, `count_lt`, `count_eq`, and `count_gt`
+//! - Predecessor/successor queries (`prev_less_or_eq`, `next_greater_or_eq`), `select_nth(x, nth)`
+//!   positional lookup, and `distinct_in_range(l, r)` exact subarray frequency histograms.
 
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
@@ -23,7 +24,7 @@ struct WaveNode {
     right: Option<usize>,
 }
 
-/// Wavelet Tree supporting exact subarray $k$-th order statistic and 2D orthogonal range counting.
+/// Wavelet Tree supporting exact subarray $k$-th order statistic, range frequency, and predecessor/successor queries.
 #[derive(Clone, Debug)]
 pub struct WaveletTree {
     n: usize,
@@ -33,6 +34,7 @@ pub struct WaveletTree {
 }
 
 impl WaveletTree {
+    /// Builds a coordinate-compressed Wavelet Tree over `values` in $O(N \log \Sigma)$.
     pub fn build(values: &[i64]) -> WaveletTree {
         let n = values.len();
         if n == 0 {
@@ -114,6 +116,11 @@ impl WaveletTree {
         self.n == 0
     }
 
+    /// Returns the sorted deduplicated value alphabet of the indexed sequence.
+    pub fn alphabet(&self) -> &[i64] {
+        &self.alphabet
+    }
+
     /// Returns the 0-based `k`-th smallest value in inclusive subarray `[l..=r]`.
     pub fn range_kth(&self, mut l: usize, mut r: usize, mut k: usize) -> Option<i64> {
         if self.n == 0 || l > r || r >= self.n || k > r - l {
@@ -141,6 +148,25 @@ impl WaveletTree {
         }
     }
 
+    /// Returns the lower median of inclusive subarray `[l..=r]`.
+    pub fn range_median(&self, l: usize, r: usize) -> Option<i64> {
+        if self.n == 0 || l > r || r >= self.n {
+            return None;
+        }
+        let mid = (r - l) / 2;
+        self.range_kth(l, r, mid)
+    }
+
+    /// Returns the exact rational quantile `num / den` (`0 <= num <= den`, `den > 0`) on `[l..=r]`.
+    pub fn range_quantile(&self, l: usize, r: usize, num: usize, den: usize) -> Option<i64> {
+        if den == 0 || num > den || self.n == 0 || l > r || r >= self.n {
+            return None;
+        }
+        let span = r - l;
+        let k = (span.saturating_mul(num)) / den;
+        self.range_kth(l, r, k.min(span))
+    }
+
     /// Counts elements `<= x` in inclusive subarray `[l..=r]`.
     pub fn count_le(&self, l: usize, r: usize, x: i64) -> usize {
         if self.n == 0 || l > r || r >= self.n {
@@ -155,6 +181,61 @@ impl WaveletTree {
             return 0;
         };
         self.count_le_rec(root, l, r, max_sym)
+    }
+
+    /// Counts elements strictly `< x` in inclusive subarray `[l..=r]`.
+    pub fn count_lt(&self, l: usize, r: usize, x: i64) -> usize {
+        if x == i64::MIN {
+            0
+        } else {
+            self.count_le(l, r, x - 1)
+        }
+    }
+
+    /// Counts elements strictly `> x` in inclusive subarray `[l..=r]`.
+    pub fn count_gt(&self, l: usize, r: usize, x: i64) -> usize {
+        if self.n == 0 || l > r || r >= self.n {
+            return 0;
+        }
+        (r - l + 1).saturating_sub(self.count_le(l, r, x))
+    }
+
+    /// Counts exact occurrences of `x` inside inclusive subarray `[l..=r]` in $O(\log \Sigma)$.
+    pub fn count_eq(&self, mut l: usize, mut r: usize, x: i64) -> usize {
+        if self.n == 0 || l > r || r >= self.n {
+            return 0;
+        }
+        let Ok(sym) = self.alphabet.binary_search(&x) else {
+            return 0;
+        };
+        let Some(mut cur) = self.root else {
+            return 0;
+        };
+        loop {
+            let node = &self.nodes[cur];
+            if node.lo == node.hi {
+                return r - l + 1;
+            }
+            let mid = node.lo + (node.hi - node.lo) / 2;
+            let lb = node.left_prefix[l];
+            let rb = node.left_prefix[r + 1];
+            if sym <= mid {
+                if rb == lb {
+                    return 0;
+                }
+                l = lb;
+                r = rb - 1;
+                cur = match node.left { Some(c) => c, None => return 0 };
+            } else {
+                let r_cnt = (r - l + 1) - (rb - lb);
+                if r_cnt == 0 {
+                    return 0;
+                }
+                l = l - lb;
+                r = r - rb;
+                cur = match node.right { Some(c) => c, None => return 0 };
+            }
+        }
     }
 
     fn count_le_rec(&self, idx: usize, l: usize, r: usize, max_sym: usize) -> usize {
@@ -198,6 +279,84 @@ impl WaveletTree {
         };
         up.saturating_sub(below)
     }
+
+    /// Returns the largest element `<= x` occurring in `[l..=r]`, or `None` if all elements are `> x`.
+    pub fn prev_less_or_eq(&self, l: usize, r: usize, x: i64) -> Option<i64> {
+        let c = self.count_le(l, r, x);
+        if c == 0 {
+            None
+        } else {
+            self.range_kth(l, r, c - 1)
+        }
+    }
+
+    /// Returns the smallest element `>= x` occurring in `[l..=r]`, or `None` if all elements are `< x`.
+    pub fn next_greater_or_eq(&self, l: usize, r: usize, x: i64) -> Option<i64> {
+        let lt = self.count_lt(l, r, x);
+        if self.n == 0 || l > r || r >= self.n || lt > r - l {
+            None
+        } else {
+            self.range_kth(l, r, lt)
+        }
+    }
+
+    /// Returns the 0-based index of the `nth` (0-based) occurrence of `x` in the full sequence.
+    pub fn select_nth(&self, x: i64, nth: usize) -> Option<usize> {
+        if self.n == 0 {
+            return None;
+        }
+        let total = self.count_eq(0, self.n - 1, x);
+        if nth >= total {
+            return None;
+        }
+        let mut lo = 0usize;
+        let mut hi = self.n - 1;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.count_eq(0, mid, x) > nth {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        Some(lo)
+    }
+
+    /// Enumerates all distinct `(value, count)` pairs occurring in `[l..=r]` in sorted value order.
+    pub fn distinct_in_range(&self, l: usize, r: usize) -> Vec<(i64, usize)> {
+        let mut out = Vec::new();
+        if self.n == 0 || l > r || r >= self.n {
+            return out;
+        }
+        if let Some(root) = self.root {
+            self.distinct_rec(root, l, r, &mut out);
+        }
+        out
+    }
+
+    fn distinct_rec(&self, idx: usize, l: usize, r: usize, out: &mut Vec<(i64, usize)>) {
+        if l > r {
+            return;
+        }
+        let node = &self.nodes[idx];
+        if node.lo == node.hi {
+            out.push((self.alphabet[node.lo], r - l + 1));
+            return;
+        }
+        let lb = node.left_prefix[l];
+        let rb = node.left_prefix[r + 1];
+        if rb > lb {
+            if let Some(lc) = node.left {
+                self.distinct_rec(lc, lb, rb - 1, out);
+            }
+        }
+        let r_cnt = (r - l + 1) - (rb - lb);
+        if r_cnt > 0 {
+            if let Some(rc) = node.right {
+                self.distinct_rec(rc, l - lb, r - rb, out);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -209,11 +368,92 @@ mod tests {
         let prices = [10_200, 9_800, 10_500, 10_000, 9_900, 10_200, 11_000, 9_750];
         let wt = WaveletTree::build(&prices);
         assert_eq!(wt.len(), 8);
-        // Subarray [1..=5] = [9800, 10500, 10000, 9900, 10200] -> sorted: [9800, 9900, 10000, 10200, 10500]
         assert_eq!(wt.range_kth(1, 5, 0), Some(9_800));
-        assert_eq!(wt.range_kth(1, 5, 2), Some(10_000)); // median
+        assert_eq!(wt.range_kth(1, 5, 2), Some(10_000));
+        assert_eq!(wt.range_median(1, 5), Some(10_000));
         assert_eq!(wt.range_kth(1, 5, 4), Some(10_500));
         assert_eq!(wt.range_freq(0, 7, 9_900, 10_200), 4);
         assert_eq!(wt.count_le(2, 6, 10_100), 2);
+    }
+
+    #[test]
+    fn empty_single_element_and_all_equal_edge_cases() {
+        let empty = WaveletTree::build(&[]);
+        assert!(empty.is_empty());
+        assert_eq!(empty.range_kth(0, 0, 0), None);
+        assert_eq!(empty.count_eq(0, 0, 1), 0);
+        assert!(empty.distinct_in_range(0, 0).is_empty());
+
+        let same = WaveletTree::build(&[42, 42, 42, 42]);
+        assert_eq!(same.alphabet(), &[42]);
+        assert_eq!(same.range_kth(1, 3, 2), Some(42));
+        assert_eq!(same.count_eq(0, 3, 42), 4);
+        assert_eq!(same.count_eq(0, 3, 99), 0);
+        assert_eq!(same.select_nth(42, 2), Some(2));
+        assert_eq!(same.select_nth(42, 4), None);
+    }
+
+    #[test]
+    fn predecessor_successor_and_extreme_i64_values() {
+        let vals = [i64::MIN, -100, 0, 50, i64::MAX, -100];
+        let wt = WaveletTree::build(&vals);
+        assert_eq!(wt.prev_less_or_eq(0, 5, 49), Some(0));
+        assert_eq!(wt.prev_less_or_eq(1, 4, -200), None);
+        assert_eq!(wt.next_greater_or_eq(0, 5, 1), Some(50));
+        assert_eq!(wt.next_greater_or_eq(0, 3, 100), None);
+        assert_eq!(wt.count_lt(0, 5, i64::MIN), 0);
+        assert_eq!(wt.range_freq(0, 5, i64::MIN, i64::MAX), 6);
+    }
+
+    #[test]
+    fn distinct_histogram_and_select_nth_exact_positions() {
+        let seq = [7, 3, 7, 1, 3, 7, 9, 3];
+        let wt = WaveletTree::build(&seq);
+        assert_eq!(wt.distinct_in_range(1, 6), vec![(1, 1), (3, 2), (7, 2), (9, 1)]);
+        assert_eq!(wt.select_nth(7, 0), Some(0));
+        assert_eq!(wt.select_nth(7, 1), Some(2));
+        assert_eq!(wt.select_nth(7, 2), Some(5));
+        assert_eq!(wt.select_nth(3, 2), Some(7));
+        assert_eq!(wt.select_nth(100, 0), None);
+    }
+
+    #[test]
+    fn quantile_and_count_lt_gt_invariants() {
+        let seq = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
+        let wt = WaveletTree::build(&seq);
+        assert_eq!(wt.range_quantile(0, 9, 0, 100), Some(10));
+        assert_eq!(wt.range_quantile(0, 9, 50, 100), Some(50));
+        assert_eq!(wt.range_quantile(0, 9, 100, 100), Some(100));
+        assert_eq!(wt.range_quantile(0, 9, 1, 0), None);
+        assert_eq!(wt.range_quantile(0, 9, 101, 100), None);
+
+        for x in [0, 30, 55, 100, 200] {
+            let lt = wt.count_lt(1, 8, x);
+            let eq = wt.count_eq(1, 8, x);
+            let gt = wt.count_gt(1, 8, x);
+            assert_eq!(lt + eq + gt, 8);
+        }
+    }
+
+    #[test]
+    fn deterministic_prng_equivalence_against_bruteforce() {
+        let mut s = 0x517c_c1b7_2722_0a95u64;
+        let mut data = Vec::with_capacity(64);
+        for _ in 0..64 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            data.push(((s >> 48) as i64 % 25) - 12);
+        }
+        let wt = WaveletTree::build(&data);
+        for l in (0..64).step_by(7) {
+            for r in (l..64).step_by(9) {
+                let mut sub = data[l..=r].to_vec();
+                sub.sort_unstable();
+                for (k, &expected) in sub.iter().enumerate() {
+                    assert_eq!(wt.range_kth(l, r, k), Some(expected));
+                }
+                let bf_band = sub.iter().filter(|&&v| (-5..=5).contains(&v)).count();
+                assert_eq!(wt.range_freq(l, r, -5, 5), bf_band);
+            }
+        }
     }
 }
